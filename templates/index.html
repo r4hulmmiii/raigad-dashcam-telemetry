@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Raigad Dashcam Telemetry Analytics</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+        #map { height: 460px; width: 100%; border-radius: 0.5rem; z-index: 1; }
+        .car-dot {
+            width: 14px;
+            height: 14px;
+            background: #ef4444;
+            border: 2px solid #ffffff;
+            border-radius: 50%;
+            box-shadow: 0 0 8px rgba(0, 0, 0, 0.5);
+        }
+    </style>
+</head>
+<body class="bg-slate-100 text-slate-800">
+
+    <!-- Top Header -->
+    <header class="bg-slate-900 text-white px-6 py-4 flex justify-between items-center shadow">
+        <div>
+            <h1 class="text-lg font-bold">Raigad Dashcam Telemetry &amp; Route Analytics</h1>
+            <p class="text-xs text-slate-400">Pillai School of Engineering • Automobile Engineering Dept</p>
+        </div>
+        <span id="trip-badge" class="text-xs bg-blue-600 px-3 py-1.5 rounded-full font-mono">
+            Click any road segment on the map
+        </span>
+    </header>
+
+    <!-- Main Content -->
+    <main class="p-6 max-w-7xl mx-auto space-y-6">
+
+        <div class="grid grid-cols-12 gap-6">
+            <!-- Left: Interactive Map -->
+            <div class="col-span-12 lg:col-span-7 bg-white p-4 rounded-xl shadow-sm border">
+                <div class="flex justify-between items-center mb-2">
+                    <span class="text-xs font-bold uppercase text-slate-500">Captured Route Map</span>
+                    <span class="text-xs text-slate-500">🟢 &gt;40 km/h | 🔵 20-40 km/h | 🟠 &lt;20 km/h</span>
+                </div>
+                <div id="map"></div>
+            </div>
+
+            <!-- Right: Video & Live Telemetry Cards -->
+            <div class="col-span-12 lg:col-span-5 space-y-4">
+                <div class="bg-white p-4 rounded-xl shadow-sm border">
+                    <div class="flex justify-between items-center mb-2">
+                        <span class="text-xs font-bold uppercase text-slate-500">Dashcam Preview (480p)</span>
+                        <span id="video-status" class="text-xs px-2 py-0.5 rounded bg-slate-200">Idle</span>
+                    </div>
+                    <video id="player" class="w-full aspect-video bg-black rounded-lg" controls muted playsinline></video>
+                </div>
+
+                <!-- 4 Data Cards -->
+                <div class="grid grid-cols-2 gap-3">
+                    <div class="bg-white p-3 rounded-xl border shadow-sm">
+                        <p class="text-xs text-slate-400 uppercase">Speed</p>
+                        <p class="text-2xl font-bold text-blue-600"><span id="val-speed">--</span> <span class="text-xs text-slate-500">km/h</span></p>
+                    </div>
+                    <div class="bg-white p-3 rounded-xl border shadow-sm">
+                        <p class="text-xs text-slate-400 uppercase">Time (UTC)</p>
+                        <p id="val-time" class="text-xl font-bold font-mono">--:--:--</p>
+                    </div>
+                    <div class="bg-white p-3 rounded-xl border shadow-sm">
+                        <p class="text-xs text-slate-400 uppercase">Coordinates</p>
+                        <p id="val-coords" class="text-xs font-mono font-bold mt-1">--.-----, --.-----</p>
+                    </div>
+                    <div class="bg-white p-3 rounded-xl border shadow-sm">
+                        <p class="text-xs text-slate-400 uppercase">Elapsed Time</p>
+                        <p class="text-xl font-bold text-emerald-600"><span id="val-sec">0s</span> <span id="val-total" class="text-xs text-slate-400">/ 60s</span></p>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Bottom: Speed Chart -->
+        <div class="bg-white p-4 rounded-xl shadow-sm border">
+            <h2 class="text-sm font-bold text-slate-700 mb-1">Speed vs. Time Graph (Click any point to jump video)</h2>
+            <div class="h-48">
+                <canvas id="speedChart"></canvas>
+            </div>
+        </div>
+
+    </main>
+
+    <script>
+        // 1. Setup Map
+        const map = L.map("map").setView([18.25, 73.40], 11);
+        L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png").addTo(map);
+
+        let tripPoints = [];
+        let carMarker = null;
+        let selectedLine = null;
+        const player = document.getElementById("player");
+
+        // 2. Setup Speed Chart
+        const speedChart = new Chart(document.getElementById("speedChart"), {
+            type: "line",
+            data: {
+                labels: [],
+                datasets: [{
+                    label: "Speed (km/h)",
+                    data: [],
+                    borderColor: "#2563eb",
+                    backgroundColor: "rgba(37, 99, 235, 0.1)",
+                    fill: true,
+                    tension: 0.2
+                }]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                onClick: (e, items) => {
+                    if (items.length > 0 && tripPoints.length > 0) {
+                        player.currentTime = items[0].index;
+                        player.play();
+                    }
+                }
+            }
+        });
+
+        // 3. Load All Trips onto Map
+        fetch("/api/routes")
+            .then(res => res.json())
+            .then(geojson => {
+                const routesLayer = L.geoJSON(geojson, {
+                    style: (feature) => {
+                        const spd = feature.properties.avg_speed;
+                        const color = spd > 40 ? "#10b981" : (spd > 20 ? "#3b82f6" : "#f59e0b");
+                        return { color: color, weight: 4 };
+                    },
+                    onEachFeature: (feature, layer) => {
+                        const id = feature.properties.trip_id;
+                        layer.bindTooltip(`Trip: ${id} (${feature.properties.avg_speed} km/h)`);
+
+                        layer.on("click", () => {
+                            if (selectedLine) routesLayer.resetStyle(selectedLine);
+                            selectedLine = layer;
+                            layer.setStyle({ color: "#dc2626", weight: 6 });
+                            selectTrip(id);
+                        });
+                    }
+                }).addTo(map);
+
+                map.fitBounds(routesLayer.getBounds());
+            });
+
+        // 4. Load Selected Trip Video & Telemetry
+        function selectTrip(tripId) {
+            document.getElementById("trip-badge").innerText = `Active Trip: ${tripId}`;
+
+            fetch(`/api/telemetry/${tripId}`)
+                .then(res => res.json())
+                .then(data => {
+                    tripPoints = data.points;
+                    const statusEl = document.getElementById("video-status");
+
+                    if (data.video_file) {
+                        player.src = `/videos/${data.video_file}`;
+                        player.play();
+                        statusEl.innerText = data.video_file;
+                    } else {
+                        player.removeAttribute("src");
+                        statusEl.innerText = "Video Missing";
+                    }
+
+                    // Update Chart
+                    speedChart.data.labels = tripPoints.map(p => `${p.sec}s`);
+                    speedChart.data.datasets[0].data = tripPoints.map(p => p.speed);
+                    speedChart.update();
+
+                    // Place Red Car Marker on Map
+                    if (carMarker) map.removeLayer(carMarker);
+                    carMarker = L.marker([tripPoints[0].lat, tripPoints[0].lng], {
+                        icon: L.divIcon({ className: "car-dot", iconSize: [14, 14] })
+                    }).addTo(map);
+
+                    document.getElementById("val-total").innerText = `/ ${tripPoints.length}s`;
+                    updateCards(tripPoints[0]);
+                });
+        }
+
+        // 5. Update KPI Cards & Marker Position
+        function updateCards(pt) {
+            document.getElementById("val-speed").innerText = pt.speed;
+            document.getElementById("val-time").innerText = pt.time;
+            document.getElementById("val-coords").innerText = `${pt.lat}, ${pt.lng}`;
+            document.getElementById("val-sec").innerText = `${pt.sec}s`;
+            if (carMarker) carMarker.setLatLng([pt.lat, pt.lng]);
+        }
+
+        // 6. Sync Video Time with Map & Cards
+        player.addEventListener("timeupdate", () => {
+            const currentSec = Math.floor(player.currentTime);
+            const pt = tripPoints.find(item => item.sec === currentSec);
+            if (pt) updateCards(pt);
+        });
+    </script>
+</body>
+</html>
