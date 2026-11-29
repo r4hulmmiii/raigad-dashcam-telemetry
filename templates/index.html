@@ -135,14 +135,16 @@
                         return { color: color, weight: 4 };
                     },
                     onEachFeature: (feature, layer) => {
-                        const id = feature.properties.trip_id;
-                        layer.bindTooltip(`Trip: ${id} (${feature.properties.avg_speed} km/h)`);
+                        const props = feature.properties;
+                        layer.bindTooltip(
+                            `Trip: ${props.trip_id} | Avg: ${props.avg_speed} km/h | Max: ${props.max_speed} km/h | ${props.distance_km} km`
+                        );
 
                         layer.on("click", () => {
                             if (selectedLine) routesLayer.resetStyle(selectedLine);
                             selectedLine = layer;
                             layer.setStyle({ color: "#dc2626", weight: 6 });
-                            selectTrip(id);
+                            selectTrip(props.trip_id);
                         });
                     }
                 }).addTo(map);
@@ -157,8 +159,9 @@
             fetch(`/api/telemetry/${tripId}`)
                 .then(res => res.json())
                 .then(data => {
-                    tripPoints = data.points;
-                    const statusEl = document.getElementById("video-status");
+                    const sum = data.summary || {};
+                    document.getElementById("trip-badge").innerText =
+                        `Trip: ${tripId} • ${sum.distance_km ?? 0} km • Max ${sum.max_speed ?? 0} km/h`;
 
                     if (data.video_file) {
                         player.src = `/videos/${data.video_file}`;

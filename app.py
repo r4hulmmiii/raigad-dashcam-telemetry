@@ -1,25 +1,54 @@
 import os
 import glob
+import math
 from datetime import datetime, timedelta
 import pandas as pd
 from flask import Flask, render_template, jsonify, send_from_directory
 
 app = Flask(__name__)
 
-# Automatically detect current folder path (works on any laptop/drive)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 VIDEO_DIR = os.path.join(BASE_DIR, "preview_videos")
 
 
-def load_gps_data():
-    """Read the CSV file and keep only valid RMC GPS records."""
-    csv_files = glob.glob(os.path.join(BASE_DIR, "*.csv"))
+def haversine_km(lat1, lon1, lat2, lon2):
+    """Calculate distance in km between two GPS points."""
+    radius_km = 6371.0
+    p1 = math.radians(lat1)
+    p2 = math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * radius_km * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+
+def calculate_trip_distance_km(group):
+    """Add up segment distances for a single trip."""
+    coords = group[["Lat", "Lon"]].to_numpy()
+    total_km = 0.0
+    for i in range(1, len(coords)):
+        total_km += haversine_km(coords[i - 1][0], coords[i - 1][1], coords[i][0], coords[i][1])
+    return round(total_km, 2)
+
+
+def pick_gps_csv_file():
+    """Safely choose the GPS CSV file from the project folder."""
+    csv_files = sorted(glob.glob(os.path.join(BASE_DIR, "*.csv")))
     if not csv_files:
         raise FileNotFoundError("No CSV file found in the project folder.")
 
-    df = pd.read_csv(csv_files[0])
+    for path in csv_files:
+        fname = os.path.basename(path).lower()
+        if "gps" in fname:
+            return path
+    return csv_files[0]
 
-    # Keep only valid RMC sentences (contains speed, date, and coordinates)
+
+def load_gps_data():
+    """Read the GPS CSV file and keep only valid RMC records."""
+    chosen_csv = pick_gps_csv_file()
+    df = pd.read_csv(chosen_csv)
+
     df = df[(df["Sentence"] == "RMC") & (df["Status"] == "A")].copy()
     df = df.dropna(subset=["Lat", "Lon"])
     df["Speed"] = pd.to_numeric(df["Speed"], errors="coerce").fillna(0.0)
@@ -27,16 +56,14 @@ def load_gps_data():
 
 
 def find_video_for_trip(trip_id):
-    """Find the matching MP4 video (accounts for the 60-second dashcam file save offset)."""
+    """Find matching MP4 video (handles 60-second dashcam file save offset)."""
     if not os.path.exists(VIDEO_DIR):
         return None
 
     nmea_time = datetime.strptime(trip_id, "%Y%m%d-%H%M%S")
     expected_video_time = nmea_time - timedelta(seconds=60)
-
     mp4_files = [f for f in os.listdir(VIDEO_DIR) if f.endswith(".mp4")]
 
-    # First check ~60 seconds earlier, then check exact timestamp
     for target_time in [expected_video_time, nmea_time]:
         for fname in mp4_files:
             vid_stamp = fname.replace("CH1-", "").replace(".mp4", "")
@@ -50,19 +77,16 @@ def find_video_for_trip(trip_id):
     return None
 
 
-# Load data once when the server starts
 gps_df = load_gps_data()
 
 
 @app.route("/")
 def home():
-    """Load the main web dashboard."""
     return render_template("index.html")
 
 
 @app.route("/api/routes")
 def get_routes():
-    """Send all trips as map lines (GeoJSON) to the frontend."""
     features = []
 
     for filename, group in gps_df.groupby("Filename", sort=False):
@@ -73,7 +97,10 @@ def get_routes():
             "type": "Feature",
             "properties": {
                 "trip_id": trip_id,
-                "avg_speed": round(group["Speed"].mean(), 1)
+                "avg_speed": round(group["Speed"].mean(), 1),
+                "max_speed": round(group["Speed"].max(), 1),
+                "distance_km": calculate_trip_distance_km(group),
+                "points_count": int(len(group))
             },
             "geometry": {
                 "type": "LineString",
@@ -86,7 +113,6 @@ def get_routes():
 
 @app.route("/api/telemetry/<trip_id>")
 def get_trip_details(trip_id):
-    """Send second-by-second GPS points and matching video name for a clicked trip."""
     target_file = f"CH1-{trip_id}.NMEA"
     trip_rows = gps_df[gps_df["Filename"] == target_file].reset_index(drop=True)
 
@@ -105,13 +131,18 @@ def get_trip_details(trip_id):
     return jsonify({
         "trip_id": trip_id,
         "video_file": video_name,
+        "summary": {
+            "avg_speed": round(float(trip_rows["Speed"].mean()), 1) if len(trip_rows) else 0.0,
+            "max_speed": round(float(trip_rows["Speed"].max()), 1) if len(trip_rows) else 0.0,
+            "distance_km": calculate_trip_distance_km(trip_rows) if len(trip_rows) > 1 else 0.0,
+            "duration_sec": int(len(trip_rows))
+        },
         "points": points
     })
 
 
 @app.route("/videos/<filename>")
 def stream_video(filename):
-    """Serve the 480p MP4 video file to the browser player."""
     return send_from_directory(VIDEO_DIR, filename)
 
 
